@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+local_output/
+mlruns/
+spark-warehouse/
+metastore_db/
+derby.log
+.DS_Store

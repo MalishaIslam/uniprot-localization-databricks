@@ -1,0 +1,7 @@
+pyspark==3.5.3
+numpy
+pandas<3
+scikit-learn
+matplotlib
+mlflow-skinny
+pytest
