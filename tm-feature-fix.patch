@@ -1,0 +1,210 @@
+diff --git a/README.md b/README.md
+index ea92fe1..41ac8be 100644
+--- a/README.md
++++ b/README.md
+@@ -12,7 +12,7 @@ the ~200k reviewed eukaryotic proteins in **UniProt Swiss-Prot**, cleans them wi
+ flowchart LR
+     A[UniProt REST API<br/>Swiss-Prot, Eukaryota] -->|00_ingest| B[(bronze_uniprot<br/>raw TSV in Delta)]
+     B -->|01_clean<br/>sequence QC, label parsing, dedup| C[(silver_proteins)]
+-    C -->|02_features<br/>52 Spark SQL features| D[(gold_features)]
++    C -->|02_features<br/>53 Spark SQL features| D[(gold_features)]
+     D -->|03_train<br/>Spark ML + MLflow| E[LogReg / Random Forest<br/>metrics, confusion matrix]
+ ```
+ 
+@@ -22,7 +22,7 @@ flowchart LR
+ |---|---|---|
+ | Bronze | `00_ingest_bronze` | Streams Swiss-Prot (accession, organism, sequence, location comment) into a UC volume; loads it unchanged into Delta with source-file and ingest-time columns. |
+ | Silver | `01_clean_silver` | Keeps only the 20 standard amino acids and lengths 50–2000; parses UniProt's free-text location comment (evidence codes, notes, isoforms) into 10 compartments with regex; keeps single-location proteins; deduplicates identical sequences and drops ones with conflicting labels. Prints a data-quality funnel. |
+-| Gold | `02_features_gold` | 52 features from native Spark SQL expressions (no Python UDFs): global and N-terminal amino-acid composition, Kyte-Doolittle hydropathy, charge, PTS1 / KDEL C-terminal motifs, a transmembrane-helix count. Deterministic hash-based train/test split. |
++| Gold | `02_features_gold` | 53 features from native Spark SQL expressions (no Python UDFs): global and N-terminal amino-acid composition, Kyte-Doolittle hydropathy, charge, PTS1 / KDEL C-terminal motifs, and a sliding-window (19-residue Kyte-Doolittle) transmembrane-helix count. Deterministic hash-based train/test split. |
+ | Model | `03_train_mlflow` | Class-weighted multinomial logistic regression and random forest in Spark ML; logs params, accuracy / macro-F1 / balanced accuracy, per-class scores and the confusion matrix to MLflow; saves the best pipeline. |
+ 
+ All transformation logic lives in `src/protloc/` and is unit-tested with local Spark
+@@ -36,7 +36,7 @@ Cells route proteins using short signals, mostly at the ends of the sequence:
+ - **Mitochondrial** proteins start with a positively charged, Ser/Thr-rich transit peptide → `nterm_basic`, `nterm_net_charge`, `nterm_hydroxyl`.
+ - **Chloroplast** transit peptides are Ser/Thr-rich → `nterm_S`, `nterm_T`.
+ - **Peroxisomal** proteins often end in `SKL`-like PTS1 → `pts1`; **ER-resident** ones in `KDEL` → `er_retention`.
+-- **Membrane** proteins contain ~20-residue hydrophobic helices → `tm_runs`.
++- **Membrane** proteins contain ~20-residue hydrophobic helices → `tm_segments`, `max_hydro_window`.
+ 
+ ## Run it on Databricks (Free Edition works)
+ 
+@@ -55,7 +55,7 @@ Cells route proteins using short signals, mostly at the ends of the sequence:
+ 
+ ```bash
+ pip install -r requirements-dev.txt          # needs Java 17+
+-pytest -q                                    # 28 unit tests
++pytest -q                                    # unit tests
+ 
+ # end-to-end on the real file (download the URL printed by notebook 00), or on synthetic data:
+ python scripts/make_synthetic_uniprot.py data/synthetic.tsv.gz
+diff --git a/notebooks/02_features_gold.py b/notebooks/02_features_gold.py
+index 161b1e5..c41f47d 100644
+--- a/notebooks/02_features_gold.py
++++ b/notebooks/02_features_gold.py
+@@ -2,9 +2,9 @@
+ # MAGIC %md
+ # MAGIC # 02 · Features → gold
+ # MAGIC
+-# MAGIC 52 sequence features computed with native Spark SQL expressions
++# MAGIC 53 sequence features computed with native Spark SQL expressions
+ # MAGIC (`src/protloc/features.py`): global and N-terminal amino-acid composition,
+-# MAGIC hydropathy, charge, C-terminal targeting motifs (PTS1, KDEL) and a crude
++# MAGIC hydropathy, charge, C-terminal targeting motifs (PTS1, KDEL) and a sliding-window
+ # MAGIC transmembrane-helix count. Adds a deterministic train/test split column.
+ 
+ # COMMAND ----------
+@@ -51,7 +51,8 @@ display(
+         F.round(F.avg("nterm_hydroxyl"), 3).alias("nterm_ser_thr"),
+         F.round(F.avg("pts1"), 3).alias("pts1_rate"),
+         F.round(F.avg("er_retention"), 3).alias("kdel_rate"),
+-        F.round(F.avg("tm_runs"), 2).alias("tm_runs"),
++        F.round(F.avg("tm_segments"), 2).alias("tm_segments"),
++        F.round(F.avg("max_hydro_window"), 2).alias("max_hydro_window"),
+         F.count("*").alias("n"),
+     ).orderBy("label")
+ )
+diff --git a/src/protloc/features.py b/src/protloc/features.py
+index e228e80..e17cf77 100644
+--- a/src/protloc/features.py
++++ b/src/protloc/features.py
+@@ -1,6 +1,6 @@
+ """Silver -> gold: sequence features from native Spark expressions (no UDFs).
+ 
+-Feature groups (52 total)
++Feature groups (53 total)
+ - Global amino-acid composition (20)
+ - N-terminal composition, first 30 residues (20): signal peptides and
+   mitochondrial/chloroplast transit peptides live here.
+@@ -8,8 +8,10 @@ Feature groups (52 total)
+   N-terminal), net charge (whole and N-terminal), aromaticity, N-terminal
+   basic / acidic / Ser+Thr content.
+ - C-terminal signals (2): peroxisomal PTS1 tripeptide, ER-retention KDEL/HDEL.
+-- Hydrophobic stretch count proxy (1): runs of >= 18 hydrophobic residues,
+-  a rough transmembrane-helix detector.
++- Transmembrane helices (2): Kyte-Doolittle average over 19-residue sliding
++  windows (Kyte & Doolittle 1982). `tm_segments` counts separate stretches
++  with window average > 1.6 after the first 35 residues (so a signal peptide
++  is not counted as a TM helix); `max_hydro_window` is the highest window.
+ """
+ 
+ from __future__ import annotations
+@@ -22,6 +24,9 @@ from pyspark.sql import functions as F
+ from .cleaning import STANDARD_AA
+ 
+ N_TERM = 30
++TM_WINDOW = 19
++TM_THRESHOLD = 1.6
++TM_SKIP = 35  # ignore windows starting in the signal-peptide region
+ 
+ # Kyte-Doolittle hydropathy
+ KD = {
+@@ -39,7 +44,37 @@ def _weighted_sum(counts: dict[str, F.Column], weights: dict[str, float]) -> F.C
+     return reduce(lambda a, b: a + b, [counts[a] * F.lit(w) for a, w in weights.items()])
+ 
+ 
++def _with_hydropathy_windows(df: DataFrame) -> DataFrame:
++    """Add `_win`: array of mean KD hydropathy for every 19-residue window.
++
++    Built with higher-order functions (transform/slice/aggregate), so it runs in
++    the JVM / Photon with no Python UDF. The per-residue array is materialised
++    as its own column first so each window does not recompute it.
++    """
++    seq = F.col("sequence")
++    kd_map = F.create_map(*[x for aa, v in KD.items() for x in (F.lit(aa), F.lit(v))])
++    positions = F.sequence(F.lit(1), F.length(seq))
++    df = df.withColumn("_kd", F.transform(positions, lambda i: kd_map[seq.substr(i, F.lit(1))]))
++    n_win = F.greatest(F.size("_kd") - (TM_WINDOW - 1), F.lit(1))
++    window_mean = lambda i: F.aggregate(  # noqa: E731
++        F.slice("_kd", i, TM_WINDOW), F.lit(0.0), lambda acc, x: acc + x
++    ) / F.lit(float(TM_WINDOW))
++    return df.withColumn("_win", F.transform(F.sequence(F.lit(1), n_win), window_mean))
++
++
++def _tm_segments(win: F.Column) -> F.Column:
++    """Number of separate runs of windows above the threshold, after TM_SKIP."""
++    starts = F.filter(
++        F.sequence(F.lit(2), F.greatest(F.size(win), F.lit(2))),
++        lambda i: (i > TM_SKIP)
++        & (F.element_at(win, i) > TM_THRESHOLD)
++        & (F.element_at(win, i - 1) <= TM_THRESHOLD),
++    )
++    return F.size(starts).cast("double")
++
++
+ def add_features(silver: DataFrame) -> DataFrame:
++    silver = _with_hydropathy_windows(silver)
+     seq = F.col("sequence")
+     nterm = F.substring(seq, 1, N_TERM)
+     L = F.length(seq).cast("double")
+@@ -64,9 +99,8 @@ def add_features(silver: DataFrame) -> DataFrame:
+     cols["nterm_hydroxyl"] = (n["S"] + n["T"]) / Ln  # enriched in transit peptides
+     cols["pts1"] = seq.rlike(r"[SAC][KRH][LM]$").cast("double")
+     cols["er_retention"] = seq.rlike(r"[KH]DEL$").cast("double")
+-    # Number of >=18-residue hydrophobic runs (crude TM-helix count)
+-    hydrophobic_runs = F.regexp_replace(seq, r"[AILMFVWC]{18,}", "#")
+-    cols["tm_runs"] = _count(hydrophobic_runs, "#").cast("double")
++    cols["tm_segments"] = _tm_segments(F.col("_win"))
++    cols["max_hydro_window"] = F.array_max("_win")
+ 
+     return silver.select("accession", "label", "seq_len", *[c.alias(k) for k, c in cols.items()])
+ 
+diff --git a/src/protloc/modeling.py b/src/protloc/modeling.py
+index c6ac110..5491d98 100644
+--- a/src/protloc/modeling.py
++++ b/src/protloc/modeling.py
+@@ -3,7 +3,7 @@
+ Spark ML keeps training distributed and is the point of the project. The
+ scikit-learn path exists because older Databricks serverless environments did
+ not run every pyspark.ml estimator over Spark Connect; the gold table is small
+-enough (~100k rows x 52 features) to pull to the driver if needed.
++enough (~100k rows x 53 features) to pull to the driver if needed.
+ """
+ 
+ from __future__ import annotations
+diff --git a/tests/test_features.py b/tests/test_features.py
+index 3589d5d..f36cf12 100644
+--- a/tests/test_features.py
++++ b/tests/test_features.py
+@@ -12,7 +12,7 @@ def _features(spark, sequence):
+ 
+ def test_feature_count(spark):
+     df = spark.createDataFrame([("P1", "nucleus", 60, "M" * 60)], ["accession", "label", "seq_len", "sequence"])
+-    assert len(feature_columns(add_features(df))) == 52
++    assert len(feature_columns(add_features(df))) == 53
+ 
+ 
+ def test_composition_and_gravy_match_python(spark):
+@@ -31,9 +31,29 @@ def test_targeting_motifs(spark):
+     assert _features(spark, "M" + "G" * 60 + "SKL")["pts1"] == 1.0
+     assert _features(spark, "M" + "G" * 60 + "SKA")["pts1"] == 0.0
+     assert _features(spark, "M" + "G" * 60 + "KDEL")["er_retention"] == 1.0
+-    two_tm = "M" + "G" * 10 + "L" * 20 + "G" * 10 + "V" * 19 + "G" * 10
+-    assert _features(spark, two_tm)["tm_runs"] == 2.0
+-    assert _features(spark, "M" + "G" * 10 + "L" * 17 + "G" * 10)["tm_runs"] == 0.0
++
++
++# Realistic TM helices contain G/S/T/Y, which the old strict regex missed
++TM1 = "LLVAGIFLSLLAVGTLIFAV"   # KD mean 2.66
++TM2 = "IVLGFYLAVLSFIGALVWAL"   # KD mean 2.39
++LOOP = "KDENRQSKPEDGNRTKSEQD"  # strongly hydrophilic
++
++
++def test_tm_segments_count_realistic_helices(spark):
++    two_tm = "M" + LOOP * 2 + TM1 + LOOP + TM2 + LOOP
++    f = _features(spark, two_tm)
++    assert f["tm_segments"] == 2.0
++    assert f["max_hydro_window"] > 1.6
++
++
++def test_soluble_and_signal_peptide_have_no_tm(spark):
++    soluble = "M" + LOOP * 6
++    assert _features(spark, soluble)["tm_segments"] == 0.0
++    # hydrophobic stretch inside the first 35 residues = signal peptide, not TM
++    secreted = "MKKLLVAGIFLSLLAVGTLIFAVSA" + LOOP * 5
++    f = _features(spark, secreted)
++    assert f["tm_segments"] == 0.0
++    assert f["max_hydro_window"] > 1.6
+ 
+ 
+ def test_split_is_deterministic(spark):

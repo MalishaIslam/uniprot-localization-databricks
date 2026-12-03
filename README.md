@@ -40,7 +40,7 @@ Cells route proteins using short signals, mostly at the ends of the sequence:
 
 ## Run it on Databricks (Free Edition works)
 
-1. Sign up for [Databricks Free Edition](https://www.databricks.com/learn/free-edition).
+1. Sign up for [Databricks Free Edition](https://docs.databricks.com/aws/en/getting-started/free-edition).
 2. **Workspace → Create → Git folder**, paste this repo's URL.
 3. Open `notebooks/00_ingest_bronze` and attach **Serverless** compute. Run the notebooks in order: `00 → 01 → 02 → 03`.
    Defaults write to `workspace.protloc.*`; change the `catalog` / `schema` widgets if needed.
@@ -67,13 +67,49 @@ cleaning rule, but **its metrics mean nothing biologically**; it exists only as 
 
 ## Results
 
-Swiss-Prot Eukaryota, 20 % held-out test set. *(Fill in from your MLflow run.)*
+UniProt Swiss-Prot, reviewed Eukaryota (downloaded December 2026): 201,181 entries in,
+**110,621 proteins** in 10 compartments after cleaning, **21,944** in the held-out test set (20 %).
+Trained on Databricks Free Edition serverless compute with Spark ML.
 
-| Model | Accuracy | Macro-F1 | Balanced acc. |
+| Model | Accuracy | Macro-F1 | Balanced accuracy |
 |---|---|---|---|
-| Majority class baseline | – | – | – |
-| Logistic regression (Spark ML) | – | – | – |
-| Random forest (Spark ML) | – | – | – |
+| Always predict "nucleus" (majority class) | 0.214 | 0.035 | 0.100 |
+| Logistic regression, class-weighted | 0.553 | 0.450 | 0.492 |
+| **Random forest, class-weighted** | **0.710** | **0.654** | **0.648** |
+
+Macro-F1 is the headline metric because classes are imbalanced (23,586 nuclear vs 763 peroxisomal
+proteins) and it weights every compartment equally. The random forest beats logistic regression by
+0.20 macro-F1: location depends on feature *combinations* (a hydrophobic N-terminus means
+"secreted" without membrane helices but "membrane" with them), which a linear model cannot express.
+
+![Random forest confusion matrix](docs/images/confusion_matrix_rf.png)
+
+Most errors are between compartments that biology makes similar: cytoplasm ↔ nucleus (both soluble,
+no targeting signal, many proteins shuttle), mitochondrion ↔ plastid (similar N-terminal transit
+peptides) and ER ↔ Golgi (neighbours in the secretory pathway).
+
+### Data-quality funnel (notebook 01)
+
+| Stage | Proteins | Kept vs previous |
+|---|---|---|
+| Bronze: all reviewed eukaryotic entries | 201,181 | |
+| Has a subcellular-location comment | 167,089 | 83.1 % |
+| Only standard amino acids, length 50–2000 | 156,404 | 93.6 % |
+| Exactly one compartment | 115,364 | 73.8 % |
+| Unique sequence, consistent label | 110,621 | 95.9 % |
+
+### The features capture real biology (notebook 02)
+
+![Mean feature value per compartment](docs/images/feature_biology.png)
+
+Membrane proteins average 4.84 predicted transmembrane segments vs 0.18 for nuclear proteins;
+secreted proteins have the most hydrophobic N-terminus (signal peptide) yet 0.06 TM segments,
+because the first 35 residues are excluded from the TM count; 34.5 % of peroxisomal proteins end in
+a PTS1 motif vs ≤ 0.4 % in every other compartment.
+
+### Experiment tracking (notebook 03)
+
+![MLflow runs](docs/images/mlflow_runs.png)
 
 ## Limitations
 
