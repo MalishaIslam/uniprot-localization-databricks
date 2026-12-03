@@ -1,6 +1,6 @@
 # Protein subcellular location from sequence · PySpark on Databricks
 
-![tests](https://github.com/<your-username>/uniprot-localization-databricks/actions/workflows/tests.yml/badge.svg)
+![tests](https://github.com/Malisha Islam Tapotee/uniprot-localization-databricks/actions/workflows/tests.yml/badge.svg)
 
 An end-to-end data pipeline on **Databricks** (Unity Catalog, Delta Lake, MLflow) that takes
 the ~200k reviewed eukaryotic proteins in **UniProt Swiss-Prot**, cleans them with
