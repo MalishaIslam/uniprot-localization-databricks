@@ -72,6 +72,7 @@ def main():
         if a.mlflow:
             os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")  # newer MLflow gates ./mlruns
             import mlflow
+            mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "file:./mlruns"))
             mlflow.set_experiment("protloc-local")
             with mlflow.start_run(run_name=f"{model_name}-{a.engine}"):
                 mlflow.log_params({"model": model_name, "engine": a.engine})
