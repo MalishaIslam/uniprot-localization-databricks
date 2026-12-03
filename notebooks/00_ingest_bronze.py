@@ -33,10 +33,25 @@ UNIPROT_URL = (
 
 # COMMAND ----------
 
+import gzip
 import os
 import shutil
 
 import requests
+
+
+def unwrap_double_gzip(path: str) -> None:
+    """If the .gz contains another .gz (HTTP transfer compression saved on top of
+    UniProt's own gzip), remove the outer layer in place."""
+    with gzip.open(path, "rb") as f:
+        inner_is_gzip = f.read(2) == b"\x1f\x8b"
+    if inner_is_gzip:
+        tmp = "/tmp/inner.tsv.gz"
+        with gzip.open(path, "rb") as src, open(tmp, "wb") as dst:
+            shutil.copyfileobj(src, dst, length=1 << 20)
+        shutil.copy(tmp, path)
+        print("Removed an extra gzip layer")
+
 
 if os.path.exists(RAW_FILE):
     print(f"Already downloaded: {RAW_FILE} ({os.path.getsize(RAW_FILE) / 1e6:.1f} MB)")
@@ -45,6 +60,7 @@ else:
         tmp = "/tmp/uniprot.tsv.gz"
         with requests.get(UNIPROT_URL, stream=True, timeout=600) as r:
             r.raise_for_status()
+            r.raw.decode_content = True  # undo transfer compression, keep the .gz file itself
             with open(tmp, "wb") as f:
                 shutil.copyfileobj(r.raw, f, length=1 << 20)
         shutil.copy(tmp, RAW_FILE)
@@ -56,6 +72,13 @@ else:
         print(f"  2. Catalog Explorer > {CATALOG} > {SCHEMA} > Volumes > raw > Upload to this volume")
         print(f"  3. Rename it to {os.path.basename(RAW_FILE)} (or upload with that name) and rerun.")
         raise
+
+# Sanity check before Spark touches it (also repairs a file saved by an older version of this cell)
+unwrap_double_gzip(RAW_FILE)
+with gzip.open(RAW_FILE, "rt") as f:
+    header = f.readline().rstrip("\n")
+print("header:", header.split("\t"))
+assert header.startswith("Entry\t"), "File is not a UniProt TSV; delete it from the volume and rerun"
 
 # COMMAND ----------
 
