@@ -3,7 +3,7 @@
 Spark ML keeps training distributed and is the point of the project. The
 scikit-learn path exists because older Databricks serverless environments did
 not run every pyspark.ml estimator over Spark Connect; the gold table is small
-enough (~100k rows x 52 features) to pull to the driver if needed.
+enough (~100k rows x 53 features) to pull to the driver if needed.
 """
 
 from __future__ import annotations

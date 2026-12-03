@@ -12,7 +12,7 @@ def _features(spark, sequence):
 
 def test_feature_count(spark):
     df = spark.createDataFrame([("P1", "nucleus", 60, "M" * 60)], ["accession", "label", "seq_len", "sequence"])
-    assert len(feature_columns(add_features(df))) == 52
+    assert len(feature_columns(add_features(df))) == 53
 
 
 def test_composition_and_gravy_match_python(spark):
@@ -31,9 +31,29 @@ def test_targeting_motifs(spark):
     assert _features(spark, "M" + "G" * 60 + "SKL")["pts1"] == 1.0
     assert _features(spark, "M" + "G" * 60 + "SKA")["pts1"] == 0.0
     assert _features(spark, "M" + "G" * 60 + "KDEL")["er_retention"] == 1.0
-    two_tm = "M" + "G" * 10 + "L" * 20 + "G" * 10 + "V" * 19 + "G" * 10
-    assert _features(spark, two_tm)["tm_runs"] == 2.0
-    assert _features(spark, "M" + "G" * 10 + "L" * 17 + "G" * 10)["tm_runs"] == 0.0
+
+
+# Realistic TM helices contain G/S/T/Y, which the old strict regex missed
+TM1 = "LLVAGIFLSLLAVGTLIFAV"   # KD mean 2.66
+TM2 = "IVLGFYLAVLSFIGALVWAL"   # KD mean 2.39
+LOOP = "KDENRQSKPEDGNRTKSEQD"  # strongly hydrophilic
+
+
+def test_tm_segments_count_realistic_helices(spark):
+    two_tm = "M" + LOOP * 2 + TM1 + LOOP + TM2 + LOOP
+    f = _features(spark, two_tm)
+    assert f["tm_segments"] == 2.0
+    assert f["max_hydro_window"] > 1.6
+
+
+def test_soluble_and_signal_peptide_have_no_tm(spark):
+    soluble = "M" + LOOP * 6
+    assert _features(spark, soluble)["tm_segments"] == 0.0
+    # hydrophobic stretch inside the first 35 residues = signal peptide, not TM
+    secreted = "MKKLLVAGIFLSLLAVGTLIFAVSA" + LOOP * 5
+    f = _features(spark, secreted)
+    assert f["tm_segments"] == 0.0
+    assert f["max_hydro_window"] > 1.6
 
 
 def test_split_is_deterministic(spark):

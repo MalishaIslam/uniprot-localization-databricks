@@ -2,9 +2,9 @@
 # MAGIC %md
 # MAGIC # 02 · Features → gold
 # MAGIC
-# MAGIC 52 sequence features computed with native Spark SQL expressions
+# MAGIC 53 sequence features computed with native Spark SQL expressions
 # MAGIC (`src/protloc/features.py`): global and N-terminal amino-acid composition,
-# MAGIC hydropathy, charge, C-terminal targeting motifs (PTS1, KDEL) and a crude
+# MAGIC hydropathy, charge, C-terminal targeting motifs (PTS1, KDEL) and a sliding-window
 # MAGIC transmembrane-helix count. Adds a deterministic train/test split column.
 
 # COMMAND ----------
@@ -51,7 +51,8 @@ display(
         F.round(F.avg("nterm_hydroxyl"), 3).alias("nterm_ser_thr"),
         F.round(F.avg("pts1"), 3).alias("pts1_rate"),
         F.round(F.avg("er_retention"), 3).alias("kdel_rate"),
-        F.round(F.avg("tm_runs"), 2).alias("tm_runs"),
+        F.round(F.avg("tm_segments"), 2).alias("tm_segments"),
+        F.round(F.avg("max_hydro_window"), 2).alias("max_hydro_window"),
         F.count("*").alias("n"),
     ).orderBy("label")
 )

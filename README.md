@@ -12,7 +12,7 @@ the ~200k reviewed eukaryotic proteins in **UniProt Swiss-Prot**, cleans them wi
 flowchart LR
     A[UniProt REST API<br/>Swiss-Prot, Eukaryota] -->|00_ingest| B[(bronze_uniprot<br/>raw TSV in Delta)]
     B -->|01_clean<br/>sequence QC, label parsing, dedup| C[(silver_proteins)]
-    C -->|02_features<br/>52 Spark SQL features| D[(gold_features)]
+    C -->|02_features<br/>53 Spark SQL features| D[(gold_features)]
     D -->|03_train<br/>Spark ML + MLflow| E[LogReg / Random Forest<br/>metrics, confusion matrix]
 ```
 
@@ -22,7 +22,7 @@ flowchart LR
 |---|---|---|
 | Bronze | `00_ingest_bronze` | Streams Swiss-Prot (accession, organism, sequence, location comment) into a UC volume; loads it unchanged into Delta with source-file and ingest-time columns. |
 | Silver | `01_clean_silver` | Keeps only the 20 standard amino acids and lengths 50–2000; parses UniProt's free-text location comment (evidence codes, notes, isoforms) into 10 compartments with regex; keeps single-location proteins; deduplicates identical sequences and drops ones with conflicting labels. Prints a data-quality funnel. |
-| Gold | `02_features_gold` | 52 features from native Spark SQL expressions (no Python UDFs): global and N-terminal amino-acid composition, Kyte-Doolittle hydropathy, charge, PTS1 / KDEL C-terminal motifs, a transmembrane-helix count. Deterministic hash-based train/test split. |
+| Gold | `02_features_gold` | 53 features from native Spark SQL expressions (no Python UDFs): global and N-terminal amino-acid composition, Kyte-Doolittle hydropathy, charge, PTS1 / KDEL C-terminal motifs, and a sliding-window (19-residue Kyte-Doolittle) transmembrane-helix count. Deterministic hash-based train/test split. |
 | Model | `03_train_mlflow` | Class-weighted multinomial logistic regression and random forest in Spark ML; logs params, accuracy / macro-F1 / balanced accuracy, per-class scores and the confusion matrix to MLflow; saves the best pipeline. |
 
 All transformation logic lives in `src/protloc/` and is unit-tested with local Spark
@@ -36,7 +36,7 @@ Cells route proteins using short signals, mostly at the ends of the sequence:
 - **Mitochondrial** proteins start with a positively charged, Ser/Thr-rich transit peptide → `nterm_basic`, `nterm_net_charge`, `nterm_hydroxyl`.
 - **Chloroplast** transit peptides are Ser/Thr-rich → `nterm_S`, `nterm_T`.
 - **Peroxisomal** proteins often end in `SKL`-like PTS1 → `pts1`; **ER-resident** ones in `KDEL` → `er_retention`.
-- **Membrane** proteins contain ~20-residue hydrophobic helices → `tm_runs`.
+- **Membrane** proteins contain ~20-residue hydrophobic helices → `tm_segments`, `max_hydro_window`.
 
 ## Run it on Databricks (Free Edition works)
 
@@ -55,7 +55,7 @@ Cells route proteins using short signals, mostly at the ends of the sequence:
 
 ```bash
 pip install -r requirements-dev.txt          # needs Java 17+
-pytest -q                                    # 28 unit tests
+pytest -q                                    # unit tests
 
 # end-to-end on the real file (download the URL printed by notebook 00), or on synthetic data:
 python scripts/make_synthetic_uniprot.py data/synthetic.tsv.gz

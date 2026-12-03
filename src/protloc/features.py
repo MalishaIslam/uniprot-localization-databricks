@@ -1,6 +1,6 @@
 """Silver -> gold: sequence features from native Spark expressions (no UDFs).
 
-Feature groups (52 total)
+Feature groups (53 total)
 - Global amino-acid composition (20)
 - N-terminal composition, first 30 residues (20): signal peptides and
   mitochondrial/chloroplast transit peptides live here.
@@ -8,8 +8,10 @@ Feature groups (52 total)
   N-terminal), net charge (whole and N-terminal), aromaticity, N-terminal
   basic / acidic / Ser+Thr content.
 - C-terminal signals (2): peroxisomal PTS1 tripeptide, ER-retention KDEL/HDEL.
-- Hydrophobic stretch count proxy (1): runs of >= 18 hydrophobic residues,
-  a rough transmembrane-helix detector.
+- Transmembrane helices (2): Kyte-Doolittle average over 19-residue sliding
+  windows (Kyte & Doolittle 1982). `tm_segments` counts separate stretches
+  with window average > 1.6 after the first 35 residues (so a signal peptide
+  is not counted as a TM helix); `max_hydro_window` is the highest window.
 """
 
 from __future__ import annotations
@@ -22,6 +24,9 @@ from pyspark.sql import functions as F
 from .cleaning import STANDARD_AA
 
 N_TERM = 30
+TM_WINDOW = 19
+TM_THRESHOLD = 1.6
+TM_SKIP = 35  # ignore windows starting in the signal-peptide region
 
 # Kyte-Doolittle hydropathy
 KD = {
@@ -39,7 +44,37 @@ def _weighted_sum(counts: dict[str, F.Column], weights: dict[str, float]) -> F.C
     return reduce(lambda a, b: a + b, [counts[a] * F.lit(w) for a, w in weights.items()])
 
 
+def _with_hydropathy_windows(df: DataFrame) -> DataFrame:
+    """Add `_win`: array of mean KD hydropathy for every 19-residue window.
+
+    Built with higher-order functions (transform/slice/aggregate), so it runs in
+    the JVM / Photon with no Python UDF. The per-residue array is materialised
+    as its own column first so each window does not recompute it.
+    """
+    seq = F.col("sequence")
+    kd_map = F.create_map(*[x for aa, v in KD.items() for x in (F.lit(aa), F.lit(v))])
+    positions = F.sequence(F.lit(1), F.length(seq))
+    df = df.withColumn("_kd", F.transform(positions, lambda i: kd_map[seq.substr(i, F.lit(1))]))
+    n_win = F.greatest(F.size("_kd") - (TM_WINDOW - 1), F.lit(1))
+    window_mean = lambda i: F.aggregate(  # noqa: E731
+        F.slice("_kd", i, TM_WINDOW), F.lit(0.0), lambda acc, x: acc + x
+    ) / F.lit(float(TM_WINDOW))
+    return df.withColumn("_win", F.transform(F.sequence(F.lit(1), n_win), window_mean))
+
+
+def _tm_segments(win: F.Column) -> F.Column:
+    """Number of separate runs of windows above the threshold, after TM_SKIP."""
+    starts = F.filter(
+        F.sequence(F.lit(2), F.greatest(F.size(win), F.lit(2))),
+        lambda i: (i > TM_SKIP)
+        & (F.element_at(win, i) > TM_THRESHOLD)
+        & (F.element_at(win, i - 1) <= TM_THRESHOLD),
+    )
+    return F.size(starts).cast("double")
+
+
 def add_features(silver: DataFrame) -> DataFrame:
+    silver = _with_hydropathy_windows(silver)
     seq = F.col("sequence")
     nterm = F.substring(seq, 1, N_TERM)
     L = F.length(seq).cast("double")
@@ -64,9 +99,8 @@ def add_features(silver: DataFrame) -> DataFrame:
     cols["nterm_hydroxyl"] = (n["S"] + n["T"]) / Ln  # enriched in transit peptides
     cols["pts1"] = seq.rlike(r"[SAC][KRH][LM]$").cast("double")
     cols["er_retention"] = seq.rlike(r"[KH]DEL$").cast("double")
-    # Number of >=18-residue hydrophobic runs (crude TM-helix count)
-    hydrophobic_runs = F.regexp_replace(seq, r"[AILMFVWC]{18,}", "#")
-    cols["tm_runs"] = _count(hydrophobic_runs, "#").cast("double")
+    cols["tm_segments"] = _tm_segments(F.col("_win"))
+    cols["max_hydro_window"] = F.array_max("_win")
 
     return silver.select("accession", "label", "seq_len", *[c.alias(k) for k, c in cols.items()])
 
